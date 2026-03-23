@@ -3,12 +3,14 @@ FROM node:23-slim AS base
 # Default environment variables
 ENV PORT=7331
 ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
 
 # Build stage
 FROM base AS builder
 
-# Install dependencies required for Prisma
-RUN apt-get update && apt-get install -y openssl
+# Install dependencies required for Prisma and update npm
+RUN apt-get update && apt-get install -y openssl \
+    && npm install -g npm@11
 
 WORKDIR /app
 
@@ -22,8 +24,8 @@ RUN npm ci
 # Copy source code
 COPY . .
 
-# Build the application
-RUN npm run build
+# Disable Next.js telemetry and build
+RUN npx next telemetry disable && npm run build
 
 # Production stage
 FROM base

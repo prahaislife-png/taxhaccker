@@ -40,6 +40,14 @@ model User {
   sessions            Session[]
   appData             AppData[]
   progress            Progress[]
+  bankStatements      BankStatement[]
+  // Team relationships
+  teamOwned           TeamMember[]  @relation("TeamOwner")   // Teams this user owns
+  teamMemberships     TeamMember[]  @relation("TeamMember")  // Teams this user is a member of
+  // API Keys
+  apiKeys             ApiKey[]
+  // Bank Accounts
+  bankAccounts        BankAccount[]
 
   @@map("users")
 }
@@ -110,6 +118,9 @@ model Category {
   name         String
   color        String        @default("#000000")
   llm_prompt   String?
+  parentCode   String?       @map("parent_code")
+  parent       Category?     @relation("CategoryToSubcategory", fields: [parentCode, userId], references: [code, userId], onDelete: SetNull, onUpdate: Cascade)
+  children     Category[]    @relation("CategoryToSubcategory")
   transactions Transaction[]
   createdAt    DateTime      @default(now()) @map("created_at")
 
@@ -127,6 +138,23 @@ model Project {
   llm_prompt   String?
   transactions Transaction[]
   createdAt    DateTime      @default(now()) @map("created_at")
+
+  // Business Details (Company Information)
+  businessName        String?  @map("business_name")
+  businessAddress     String?  @map("business_address")
+  businessBankDetails String?  @map("business_bank_details")
+  businessLogo        String?  @map("business_logo")
+  headOfficeAddress   String?  @map("head_office_address")
+  billingAddress      String?  @map("billing_address")
+
+  // Canadian Tax Configuration
+  province          String?  // "ON", "QC", "BC", etc.
+  taxNumber         String?  @map("tax_number")          // GST/HST number
+  provinceQstNumber String?  @map("province_qst_number") // QST (Quebec only)
+
+  // Financial Settings
+  defaultCurrency String  @default("CAD") @map("default_currency")
+  fiscalYearStart String? @map("fiscal_year_start") // "MM-DD" format
 
   @@unique([userId, code])
   @@map("projects")
@@ -146,6 +174,7 @@ model Field {
   isVisibleInAnalysis Boolean  @default(false) @map("is_visible_in_analysis")
   isRequired          Boolean  @default(false) @map("is_required")
   isExtra             Boolean  @default(true) @map("is_extra")
+  order               Int      @default(0)
 
   @@unique([userId, code])
   @@map("fields")
@@ -191,8 +220,15 @@ model Transaction {
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
   text                  String?
+  // Bank import tracking
+  sourceType            String?   @map("source_type")
+  sourceId              String?   @map("source_id") @db.Uuid
+  transactionHash       String?   @map("transaction_hash")
+  linkedTransactionId   String?   @map("linked_transaction_id") @db.Uuid
 
   @@index([userId])
+  @@index([sourceType])
+  @@index([transactionHash])
   @@index([projectCode])
   @@index([categoryCode])
   @@index([issuedAt])
@@ -236,4 +272,122 @@ model Progress {
 
   @@index([userId])
   @@map("progress")
+}
+
+model BankStatement {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String    @map("user_id") @db.Uuid
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // File information
+  filename         String
+  path             String
+  mimetype         String
+  fileSize         Int       @map("file_size")
+  // Statement metadata (extracted or user-provided)
+  bankName         String?   @map("bank_name")
+  accountNumber    String?   @map("account_number")
+  periodStart      DateTime? @map("period_start")
+  periodEnd        DateTime? @map("period_end")
+  // Processing
+  status           String    @default("pending")
+  extractedData    Json?     @map("extracted_data")
+  transactionCount Int       @default(0) @map("transaction_count")
+  errorMessage     String?   @map("error_message")
+  // Timestamps
+  createdAt        DateTime  @default(now()) @map("created_at")
+  processedAt      DateTime? @map("processed_at")
+  importedAt       DateTime? @map("imported_at")
+
+  @@index([userId])
+  @@index([status])
+  @@map("bank_statements")
+}
+
+// Team member model for multi-user access
+// Allows users to grant access to their account to other users
+model TeamMember {
+  id         String    @id @default(uuid()) @db.Uuid
+  // The account owner (whose data this team member can access)
+  ownerId    String    @map("owner_id") @db.Uuid
+  owner      User      @relation("TeamOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  // The team member user
+  memberId   String    @map("member_id") @db.Uuid
+  member     User      @relation("TeamMember", fields: [memberId], references: [id], onDelete: Cascade)
+  // Role determines access level
+  // - owner: Full access including team management
+  // - accountant: Can view/edit transactions, create invoices, view reports
+  // - viewer: Read-only access to transactions and reports
+  role       String    @default("viewer")
+  // Optional: restrict to specific projects (null = all projects)
+  // JSON array of project codes, e.g. ["project-1", "project-2"]
+  projectCodes Json?   @map("project_codes")
+  // Invitation status
+  status     String    @default("pending") // pending, active, revoked
+  invitedAt  DateTime  @default(now()) @map("invited_at")
+  acceptedAt DateTime? @map("accepted_at")
+
+  @@unique([ownerId, memberId])
+  @@index([memberId])
+  @@index([ownerId])
+  @@map("team_members")
+}
+
+// API Key model for public REST API access
+model ApiKey {
+  id          String    @id @default(uuid()) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Key details
+  name        String    // User-defined name for the key
+  keyHash     String    @unique @map("key_hash") // SHA256 hash of the actual key
+  keyPrefix   String    @map("key_prefix") // First 8 chars for identification (e.g., "th_live_")
+  // Permissions and scope
+  scopes      Json      @default("[]") // Array of allowed scopes: ["transactions:read", "projects:read", etc.]
+  projectCodes Json?    @map("project_codes") // Optional: restrict to specific projects
+  // Usage tracking
+  lastUsedAt  DateTime? @map("last_used_at")
+  usageCount  Int       @default(0) @map("usage_count")
+  // Rate limiting
+  rateLimit   Int       @default(1000) @map("rate_limit") // Requests per hour
+  // Status
+  isActive    Boolean   @default(true) @map("is_active")
+  expiresAt   DateTime? @map("expires_at") // Optional expiration
+  // Timestamps
+  createdAt   DateTime  @default(now()) @map("created_at")
+  revokedAt   DateTime? @map("revoked_at")
+
+  @@index([userId])
+  @@index([keyHash])
+  @@map("api_keys")
+}
+
+// Connected bank account via Plaid
+model BankAccount {
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @map("user_id") @db.Uuid
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Plaid identifiers
+  plaidItemId     String    @map("plaid_item_id")
+  plaidAccountId  String    @map("plaid_account_id")
+  accessToken     String    @map("access_token") // Encrypted
+  // Account details
+  institutionId   String?   @map("institution_id")
+  institutionName String?   @map("institution_name")
+  accountName     String    @map("account_name")
+  accountType     String    @map("account_type") // depository, credit, etc.
+  accountSubtype  String?   @map("account_subtype") // checking, savings, etc.
+  accountMask     String?   @map("account_mask") // Last 4 digits
+  currencyCode    String    @default("CAD") @map("currency_code")
+  // Status
+  isActive        Boolean   @default(true) @map("is_active")
+  lastSyncedAt    DateTime? @map("last_synced_at")
+  errorMessage    String?   @map("error_message")
+  // Timestamps
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@unique([userId, plaidAccountId])
+  @@index([userId])
+  @@index([plaidItemId])
+  @@map("bank_accounts")
 }

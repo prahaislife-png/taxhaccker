@@ -1,4 +1,8 @@
 import { prisma } from "@/lib/db"
+import {
+  buildSearchFilters,
+  parseFilesArray,
+} from "@/lib/db-compat"
 import { Field, Prisma, Transaction } from "@/prisma/client"
 import { cache } from "react"
 import { getFields } from "./fields"
@@ -54,13 +58,10 @@ export const getTransactions = cache(
 
     if (filters) {
       if (filters.search) {
-        where.OR = [
-          { name: { contains: filters.search, mode: "insensitive" } },
-          { merchant: { contains: filters.search, mode: "insensitive" } },
-          { description: { contains: filters.search, mode: "insensitive" } },
-          { note: { contains: filters.search, mode: "insensitive" } },
-          { text: { contains: filters.search, mode: "insensitive" } },
-        ]
+        where.OR = buildSearchFilters(
+          ["name", "merchant", "description", "note", "text"],
+          filters.search
+        )
       }
 
       if (filters.dateFrom || filters.dateTo) {
@@ -135,33 +136,64 @@ export const getTransactionsByFileId = cache(async (fileId: string, userId: stri
 export const createTransaction = async (userId: string, data: TransactionData): Promise<Transaction> => {
   const { standard, extra } = await splitTransactionDataExtraFields(data, userId)
 
+  // Extract categoryCode and projectCode for proper Prisma relation handling
+  const { categoryCode, projectCode, ...standardWithoutRelations } = standard
+
   return await prisma.transaction.create({
     data: {
-      ...standard,
+      ...standardWithoutRelations,
       extra: extra,
-      items: data.items as Prisma.InputJsonValue,
-      userId,
-    },
+      items: (data.items || []) as Prisma.InputJsonValue,
+      user: { connect: { id: userId } },
+      // Use Prisma connect syntax for composite foreign keys
+      ...(categoryCode
+        ? { category: { connect: { code_userId: { code: categoryCode, userId } } } }
+        : {}),
+      ...(projectCode
+        ? { project: { connect: { code_userId: { code: projectCode, userId } } } }
+        : {}),
+    } as unknown as Prisma.TransactionCreateInput,
   })
 }
 
 export const updateTransaction = async (id: string, userId: string, data: TransactionData): Promise<Transaction> => {
   const { standard, extra } = await splitTransactionDataExtraFields(data, userId)
 
+  // Extract categoryCode and projectCode for proper Prisma relation handling
+  const { categoryCode, projectCode, ...standardWithoutRelations } = standard
+
+  // Build category relation update
+  const categoryUpdate =
+    categoryCode !== undefined
+      ? categoryCode
+        ? { category: { connect: { code_userId: { code: categoryCode, userId } } } }
+        : { category: { disconnect: true } }
+      : {}
+
+  // Build project relation update
+  const projectUpdate =
+    projectCode !== undefined
+      ? projectCode
+        ? { project: { connect: { code_userId: { code: projectCode, userId } } } }
+        : { project: { disconnect: true } }
+      : {}
+
   return await prisma.transaction.update({
     where: { id, userId },
     data: {
-      ...standard,
+      ...standardWithoutRelations,
       extra: extra,
-      items: data.items ? (data.items as Prisma.InputJsonValue) : [],
-    },
+      items: (data.items || []) as Prisma.InputJsonValue,
+      ...categoryUpdate,
+      ...projectUpdate,
+    } as unknown as Prisma.TransactionUpdateInput,
   })
 }
 
 export const updateTransactionFiles = async (id: string, userId: string, files: string[]): Promise<Transaction> => {
   return await prisma.transaction.update({
     where: { id, userId },
-    data: { files },
+    data: { files: files } as unknown as Prisma.TransactionUpdateInput,
   })
 }
 
@@ -169,9 +201,9 @@ export const deleteTransaction = async (id: string, userId: string): Promise<Tra
   const transaction = await getTransactionById(id, userId)
 
   if (transaction) {
-    const files = Array.isArray(transaction.files) ? transaction.files : []
+    const files = parseFilesArray(transaction.files)
 
-    for (const fileId of files as string[]) {
+    for (const fileId of files) {
       if ((await getTransactionsByFileId(fileId, userId)).length <= 1) {
         await deleteFile(fileId, userId)
       }
@@ -186,6 +218,52 @@ export const deleteTransaction = async (id: string, userId: string): Promise<Tra
 export const bulkDeleteTransactions = async (ids: string[], userId: string) => {
   return await prisma.transaction.deleteMany({
     where: { id: { in: ids }, userId },
+  })
+}
+
+export const duplicateTransaction = async (id: string, userId: string): Promise<Transaction> => {
+  const original = await getTransactionById(id, userId)
+  if (!original) {
+    throw new Error("Transaction not found")
+  }
+
+  // Create a copy without id, timestamps, files, and relations
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const {
+    id: _id,
+    createdAt: _createdAt,
+    updatedAt: _updatedAt,
+    files: _files,
+    items: _items,
+    extra: _extra,
+    ...rest
+  } = original as Transaction & { category?: unknown; project?: unknown }
+
+  // Remove relation fields if present (from include)
+  const { category: _category, project: _project, ...transactionData } = rest as typeof rest & {
+    category?: unknown
+    project?: unknown
+  }
+
+  // Extract categoryCode and projectCode for proper Prisma relation handling
+  const { categoryCode, projectCode, ...transactionDataWithoutRelations } = transactionData
+
+  return await prisma.transaction.create({
+    data: {
+      ...transactionDataWithoutRelations,
+      name: original.name ? `${original.name} (Copy)` : "Copy",
+      files: [],
+      items: original.items,
+      extra: original.extra,
+      user: { connect: { id: userId } },
+      // Use Prisma connect syntax for composite foreign keys
+      ...(categoryCode
+        ? { category: { connect: { code_userId: { code: categoryCode, userId } } } }
+        : {}),
+      ...(projectCode
+        ? { project: { connect: { code_userId: { code: projectCode, userId } } } }
+        : {}),
+    } as unknown as Prisma.TransactionCreateInput,
   })
 }
 

@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db"
 import { PROVIDERS } from "@/lib/llm-providers"
+import config from "@/lib/config"
 import { cache } from "react"
 import { LLMProvider } from "@/ai/providers/llmProvider"
 
@@ -7,30 +8,72 @@ export type SettingsMap = Record<string, string>
 
 /**
  * Helper to extract LLM provider settings from SettingsMap.
+ *
+ * In cloud mode (selfHosted.isEnabled = false), uses centralized API keys from environment.
+ * In self-hosted mode, uses user-provided API keys from settings.
  */
 export function getLLMSettings(settings: SettingsMap) {
+  // Cloud mode: use centralized ENV keys
+  if (!config.selfHosted.isEnabled) {
+    const cloudProviders = [
+      config.ai.googleApiKey
+        ? {
+            provider: "google" as LLMProvider,
+            apiKey: config.ai.googleApiKey,
+            model: config.ai.googleModelName,
+          }
+        : null,
+      config.ai.openaiApiKey
+        ? {
+            provider: "openai" as LLMProvider,
+            apiKey: config.ai.openaiApiKey,
+            model: config.ai.openaiModelName,
+          }
+        : null,
+      config.ai.mistralApiKey
+        ? {
+            provider: "mistral" as LLMProvider,
+            apiKey: config.ai.mistralApiKey,
+            model: config.ai.mistralModelName,
+          }
+        : null,
+    ].filter((p): p is NonNullable<typeof p> => p !== null)
+
+    return { providers: cloudProviders }
+  }
+
+  // Self-hosted mode: use user settings
   const priorities = (settings.llm_providers || "openai,google,mistral").split(",").map(p => p.trim()).filter(Boolean)
 
   const providers = priorities.map((provider) => {
+    const providerConfig = PROVIDERS.find(p => p.key === provider)
+
     if (provider === "openai") {
       return {
         provider: provider as LLMProvider,
         apiKey: settings.openai_api_key || "",
-        model: settings.openai_model_name || PROVIDERS[0]['defaultModelName'],
+        model: settings.openai_model_name || providerConfig?.defaultModelName || "gpt-4o-mini",
       }
     }
     if (provider === "google") {
       return {
         provider: provider as LLMProvider,
         apiKey: settings.google_api_key || "",
-        model: settings.google_model_name || PROVIDERS[1]['defaultModelName'],
+        model: settings.google_model_name || providerConfig?.defaultModelName || "gemini-2.0-flash",
       }
     }
     if (provider === "mistral") {
       return {
         provider: provider as LLMProvider,
         apiKey: settings.mistral_api_key || "",
-        model: settings.mistral_model_name || PROVIDERS[2]['defaultModelName'],
+        model: settings.mistral_model_name || providerConfig?.defaultModelName || "mistral-medium-latest",
+      }
+    }
+    if (provider === "ollama") {
+      return {
+        provider: provider as LLMProvider,
+        apiKey: settings.ollama_base_url || "http://localhost:11434", // Base URL, not API key
+        model: settings.ollama_model_name || providerConfig?.defaultModelName || "llava",
       }
     }
     return null
